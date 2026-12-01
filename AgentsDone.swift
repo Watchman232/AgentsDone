@@ -2907,6 +2907,9 @@ final class HotKeyManager {
     }
 }
 
+/// 面板宽度：界面和预览图共用，避免两边对不上
+let panelWidth: CGFloat = 372
+
 /// 界面语言：默认英文；系统语言是中文时用中文。
 /// 出图/测试可用 AGENTSDONE_LANG=zh|en 覆盖。
 enum L {
@@ -3255,7 +3258,8 @@ enum Snapshot {
     @MainActor
     static func measure<V: View>(_ content: V, width: CGFloat, minHeight: CGFloat) -> CGSize {
         let host = NSHostingView(rootView: content)
-        host.frame = NSRect(x: 0, y: 0, width: width > 0 ? width : 10, height: 200)
+        // 自然宽度模式要给足够大的宽度，否则 SwiftUI 会先压缩再量，量出来的比实际小
+        host.frame = NSRect(x: 0, y: 0, width: width > 0 ? width : 2000, height: 200)
         host.layoutSubtreeIfNeeded()
         let fit = host.fittingSize
         let w = width > 0 ? width : fit.width          // width 传 0 表示按内容自然宽度
@@ -3267,7 +3271,7 @@ enum Snapshot {
         SnapshotFlag.active = true
         let store = Store()
         let content = PanelView(store: store, onJump: { _ in }, onClear: {}, onMute: {})
-        let size = measure(content, width: 340, minHeight: 150)
+        let size = measure(content, width: panelWidth, minHeight: 150)
         if #available(macOS 13.0, *) { render(content, size: size, to: path) }
     }
 
@@ -3307,7 +3311,7 @@ enum Snapshot {
         ]
         for e in samples { store.ingest(e) }
         let content = PanelView(store: store, onJump: { _ in }, onClear: {}, onMute: {})
-        let size = measure(content, width: 340, minHeight: 220)
+        let size = measure(content, width: panelWidth, minHeight: 220)
         if #available(macOS 13.0, *) { render(content, size: size, to: path) }
     }
 
@@ -3328,7 +3332,7 @@ enum Snapshot {
     @MainActor
     static func renderPill(path: String) {
         let s = Session(id: "x", agent: "codex", project: "web-client",
-                        title: "重构订单页的数据层", cwd: "/tmp",
+                        title: L.t("重构订单页的数据层", "Refactor the order page data layer"), cwd: "/tmp",
                         host: "VS Code", bundleId: "com.microsoft.VSCode", tty: "",
                         state: .done, detail: L.t("重构完成，12 个测试全部通过", "Refactor done, all 12 tests pass"), updated: Date())
         // 真机上胶囊靠系统材质透出背景，导出图里垫一层不透明底色，免得在深色主题下看不清
