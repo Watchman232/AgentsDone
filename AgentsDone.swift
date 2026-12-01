@@ -72,6 +72,95 @@ func agentColor(_ a: String) -> Color {
     }
 }
 
+/// 从本机已安装的对应桌面 App 提取原生高清图标，未安装时返回 nil 走首字母徽标兜底
+enum AgentIconCache {
+    private static var cache: [String: NSImage] = [:]
+    private static var misses: Set<String> = []
+
+    static func icon(for agent: String) -> NSImage? {
+        if let hit = cache[agent] { return hit }
+        if misses.contains(agent) { return nil }
+        let bids: [String]
+        let paths: [String]
+        switch agent {
+        case "dsh":
+            bids = ["com.deepseek.dsh", "dsh-tauri", "com.deepseek.harness"]
+            paths = ["/Applications/DeepSeek Harness.app", "/Applications/DSH Tauri.app"]
+        case "codex":
+            bids = ["com.openai.codex", "com.openai.chat"]
+            paths = ["/Applications/Codex.app", "/Applications/ChatGPT.app"]
+        case "antigravity":
+            bids = ["com.google.antigravity"]
+            paths = ["/Applications/Antigravity.app"]
+        case "claude":
+            bids = ["com.anthropic.claudefordesktop"]
+            paths = ["/Applications/Claude.app"]
+        case "zcode":
+            bids = ["dev.zcode.app"]
+            paths = ["/Applications/ZCode.app"]
+        case "opencode":
+            bids = ["ai.opencode.desktop"]
+            paths = ["/Applications/OpenCode.app"]
+        default:
+            bids = []; paths = []
+        }
+        var appURL: URL?
+        for bid in bids {
+            if let u = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
+                appURL = u; break
+            }
+        }
+        if appURL == nil {
+            for p in paths where FileManager.default.fileExists(atPath: p) {
+                appURL = URL(fileURLWithPath: p); break
+            }
+        }
+        if let url = appURL {
+            let img = NSWorkspace.shared.icon(forFile: url.path)
+            cache[agent] = img
+            return img
+        }
+        misses.insert(agent)
+        return nil
+    }
+}
+
+struct AgentIconView: View {
+    let agent: String
+    var size: CGFloat = 28
+
+    var body: some View {
+        if let img = AgentIconCache.icon(for: agent) {
+            Image(nsImage: img)
+                .resizable()
+                .interpolation(.high)
+                .aspectRatio(contentMode: .fit)
+                .frame(width: size, height: size)
+                .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+                .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+        } else {
+            let aColor = agentColor(agent)
+            RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [aColor.opacity(0.22), aColor.opacity(0.11)],
+                        startPoint: .topLeading, endPoint: .bottomTrailing
+                    )
+                )
+                .frame(width: size, height: size)
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+                        .strokeBorder(aColor.opacity(0.24), lineWidth: 0.5)
+                )
+                .overlay(
+                    Text(agentInitial(agent))
+                        .font(.system(size: size * 0.43, weight: .bold, design: .rounded))
+                        .foregroundStyle(aColor)
+                )
+        }
+    }
+}
+
 // MARK: - Store
 
 final class Store: ObservableObject {
@@ -125,7 +214,7 @@ final class Store: ObservableObject {
             sessions[i].detail = ev.detail ?? sessions[i].detail
             sessions[i].host = host
             sessions[i].cwd = cwd.isEmpty ? sessions[i].cwd : cwd
-            if let b = ev.bundleId { sessions[i].bundleId = b }
+            if let b = ev.bundleId, !b.isEmpty { sessions[i].bundleId = b }
             if let t = ev.tty { sessions[i].tty = t }
             if let ti = title { sessions[i].title = ti }
         } else {
@@ -373,7 +462,9 @@ enum CodexNeeds {
 
 final class CodexWatcher {
     private let root: String
+    private let queue = DispatchQueue(label: "agentsdone.codex")
     private var stream: FSEventStreamRef?
+    private var timer: DispatchSourceTimer?
     private var offsets: [String: Int] = [:]
     private var meta: [String: (cwd: String, host: String, bundle: String, title: String)] = [:]
     /// 已经发过「等你批准」，等后续事件把它翻回运行中
@@ -385,6 +476,7 @@ final class CodexWatcher {
     }
 
     func stop() {
+        timer?.cancel(); timer = nil
         if let stream {
             FSEventStreamStop(stream); FSEventStreamInvalidate(stream); FSEventStreamRelease(stream)
             self.stream = nil
@@ -393,7 +485,11 @@ final class CodexWatcher {
 
     func start() {
         guard FileManager.default.fileExists(atPath: root) else { return }
-        for f in recentFiles() { prime(f) }
+        queue.async { [weak self] in
+            guard let self else { return }
+            for f in self.recentFiles() { self.prime(f) }
+            self.scan()
+        }
         var ctx = FSEventStreamContext(version: 0,
                                        info: Unmanaged.passUnretained(self).toOpaque(),
                                        retain: nil, release: nil, copyDescription: nil)
@@ -403,10 +499,16 @@ final class CodexWatcher {
             let me = Unmanaged<CodexWatcher>.fromOpaque(info).takeUnretainedValue()
             me.scan()
         }, &ctx, [root] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.25, flags)
-        guard let stream else { return }
-        FSEventStreamSetDispatchQueue(stream, DispatchQueue(label: "agentsdone.codex"))
-        FSEventStreamStart(stream)
-        scan()
+        if let stream {
+            FSEventStreamSetDispatchQueue(stream, queue)
+            FSEventStreamStart(stream)
+        }
+        // FSEvents 对长连接持续追加写入的文件偶发漏通知，加轻量轮询兜底
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1.5, repeating: 1.5)
+        t.setEventHandler { [weak self] in self?.scan() }
+        t.resume()
+        timer = t
     }
 
     private func recentFiles() -> [String] {
@@ -668,12 +770,12 @@ final class DSHWatcher {
         let detail = reason.isEmpty ? p + L.t("：", ": ") + tool : p + L.t("：", ": ") + tool + " · " + reason
                 emit(HookEvent(agent: "dsh", kind: "needs", sessionId: sid, cwd: cwd,
                                project: project, title: title,
-                               detail: String(detail.prefix(80)), host: "DeepSeek Harness", bundleId: ""))
+                               detail: String(detail.prefix(80)), host: "DeepSeek Harness", bundleId: "com.deepseek.dsh"))
             case "approval/decided":
                 // 批了/拒了都算继续（拒绝后通常跟着 turn/end，缓存那边会给 done）
                 emit(HookEvent(agent: "dsh", kind: "working", sessionId: sid, cwd: cwd,
                                project: project, title: title, detail: "",
-                               host: "DeepSeek Harness", bundleId: ""))
+                               host: "DeepSeek Harness", bundleId: "com.deepseek.dsh"))
             default:
                 break
             }
@@ -785,6 +887,8 @@ enum DSHLogReader {
         if let p = usable(ConfigStore.load().dshNode) { return p }
         let home = NSHomeDirectory()
         let candidates = [
+            "/Applications/DSH Tauri.app/Contents/Resources/runtime/darwin-arm64/DSH Tauri.app/Contents/MacOS/DSH Tauri",
+            home + "/Applications/DSH Tauri.app/Contents/Resources/runtime/darwin-arm64/DSH Tauri.app/Contents/MacOS/DSH Tauri",
             "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
             home + "/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness",
         ]
@@ -2275,31 +2379,139 @@ final class PillController {
 struct PillView: View {
     let session: Session
 
+    private var accent: Color {
+        session.state == .needs ? Color(red: 0.96, green: 0.56, blue: 0.14) : Color(red: 0.18, green: 0.76, blue: 0.44)
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(session.state == .needs ? Color.orange : Color.green)
-                .frame(width: 7, height: 7)
-            Text(session.title ?? session.project)
-                .font(.system(size: 12, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: 260, alignment: .leading)
-            Text(agentLabel(session.agent)).font(.system(size: 11)).foregroundStyle(.secondary)
-            if !session.host.isEmpty, session.host != agentLabel(session.agent), session.host != L.t("终端", "Terminal") {
-                Text(session.host).font(.system(size: 11)).foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            ZStack {
+                AgentIconView(agent: session.agent, size: 26)
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7.5, height: 7.5)
+                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                    .offset(x: 10, y: 10)
             }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(session.title ?? session.project)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 230, alignment: .leading)
+                HStack(spacing: 4) {
+                    Text(agentLabel(session.agent))
+                    if !session.host.isEmpty, session.host != agentLabel(session.agent), session.host != L.t("终端", "Terminal") {
+                        Text("·")
+                        Text(session.host)
+                    }
+                }
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
             Text(session.state == .needs ? L.t("需要你", "Needs you") : L.t("已完成", "Finished"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(session.state == .needs ? Color.orange : Color.green)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(accent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(accent.opacity(0.14)))
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 9)
+        .padding(.leading, 10)
+        .padding(.trailing, 12)
+        .padding(.vertical, 8)
         .background(
-            Capsule().fill(Color(nsColor: .windowBackgroundColor).opacity(0.97))
-                .shadow(color: .black.opacity(0.18), radius: 10, y: 3)
+            Capsule()
+                .fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.22), radius: 14, y: 5)
+                .shadow(color: .black.opacity(0.08), radius: 2, y: 1)
         )
-        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
+        .overlay(
+            Capsule().strokeBorder(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.28), Color.primary.opacity(0.08)],
+                    startPoint: .top, endPoint: .bottom
+                ),
+                lineWidth: 0.75
+            )
+        )
+    }
+}
+
+private struct FooterActionButton: View {
+    let icon: String
+    let label: String
+    var active: Bool = false
+    var activeColor: Color = .orange
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .medium))
+                Text(label)
+                    .font(.system(size: 11, weight: active ? .medium : .regular))
+            }
+            .foregroundStyle(active ? activeColor : (hovering ? .primary : .secondary))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(active ? activeColor.opacity(0.12) : (hovering ? Color.primary.opacity(0.07) : Color.clear))
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
+private func cleanPreviewText(_ raw: String) -> String {
+    var s = raw
+        .replacingOccurrences(of: "\n", with: " ")
+        .replacingOccurrences(of: "**", with: "")
+        .replacingOccurrences(of: "__", with: "")
+        .replacingOccurrences(of: "`", with: "")
+    for prefix in ["### ", "## ", "# ", "- ", "* "] {
+        s = s.replacingOccurrences(of: prefix, with: "")
+    }
+    while s.contains("  ") {
+        s = s.replacingOccurrences(of: "  ", with: " ")
+    }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+private struct PulsingDot: View {
+    let color: Color
+    var active: Bool = false
+    @State private var pulse = false
+
+    var body: some View {
+        ZStack {
+            if active && !SnapshotFlag.active {
+                Circle()
+                    .fill(color.opacity(0.35))
+                    .frame(width: 9, height: 9)
+                    .scaleEffect(pulse ? 1.35 : 0.7)
+                    .opacity(pulse ? 0.0 : 0.7)
+                    .onAppear {
+                        withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: false)) {
+                            pulse = true
+                        }
+                    }
+            }
+            Circle()
+                .fill(color)
+                .frame(width: 5.5, height: 5.5)
+        }
+        .frame(width: 9, height: 9)
     }
 }
 
@@ -2309,89 +2521,197 @@ struct PanelView: View {
     var onClear: () -> Void
     var onMute: () -> Void
 
+    private var actionSessions: [Session] {
+        store.sessions.filter { $0.state != .working }
+    }
+
+    private var runningSessions: [Session] {
+        store.sessions.filter { $0.state == .working }
+    }
+
     /// 头部：有待处理的就先报待处理，否则报运行中
     var headerSummary: String {
         if store.awaiting > 0 { return L.t("\(store.awaiting) 个待处理", "\(store.awaiting) waiting") }
         if store.running > 0 { return L.t("\(store.running) 个运行中", "\(store.running) running") }
-        return L.t("无会话", "No sessions")
+        return L.t("全部空闲", "All clear")
+    }
+
+    private var headerBadgeColor: Color {
+        if store.awaiting > 0 { return Color(red: 0.96, green: 0.56, blue: 0.14) }
+        if store.running > 0 { return Color(red: 0.25, green: 0.56, blue: 0.96) }
+        return Color.secondary
+    }
+
+    private func sectionHeader(_ title: String, count: Int, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text("\(count)")
+                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(color)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(color.opacity(0.12)))
+            Spacer()
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 2)
     }
 
     private var sessionList: some View {
-        VStack(spacing: 4) {
-            ForEach(store.sessions) { s in
-                RowView(session: s).onTapGesture { onJump(s) }
+        VStack(spacing: 10) {
+            if !actionSessions.isEmpty {
+                VStack(spacing: 5) {
+                    if !runningSessions.isEmpty {
+                        sectionHeader(L.t("待处理", "Action Needed"),
+                                      count: actionSessions.count,
+                                      color: Color(red: 0.96, green: 0.56, blue: 0.14))
+                    }
+                    ForEach(actionSessions) { s in
+                        RowView(session: s, onJump: { onJump(s) }, onDismiss: { store.ack(s.id) })
+                    }
+                }
+            }
+            if !runningSessions.isEmpty {
+                VStack(spacing: 5) {
+                    if !actionSessions.isEmpty {
+                        sectionHeader(L.t("运行中", "Running"),
+                                      count: runningSessions.count,
+                                      color: Color(red: 0.25, green: 0.56, blue: 0.96))
+                    }
+                    ForEach(runningSessions) { s in
+                        RowView(session: s, onJump: { onJump(s) }, onDismiss: nil)
+                    }
+                }
             }
         }
-        .padding(8)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text("AgentsDone").font(.system(size: 12, weight: .semibold))
+            HStack(spacing: 7) {
+                Image(systemName: store.awaiting > 0 ? "bell.badge.fill" : "bell.fill")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(store.awaiting > 0 ? Color(red: 0.96, green: 0.56, blue: 0.14) : .secondary)
+                Text("AgentsDone")
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 Spacer()
-                Text(headerSummary)
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    PulsingDot(color: headerBadgeColor, active: store.awaiting == 0 && store.running > 0)
+                    Text(headerSummary)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(store.awaiting > 0 || store.running > 0 ? headerBadgeColor : .secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(headerBadgeColor.opacity(store.awaiting > 0 || store.running > 0 ? 0.12 : 0.08))
+                )
             }
-            .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 9)
+            .padding(.horizontal, 14).padding(.top, 12).padding(.bottom, 10)
 
-            Divider()
+            // 静音/勿扰状态可见提示条，避免忘记恢复
+            if store.muted || store.snoozed {
+                HStack(spacing: 6) {
+                    Image(systemName: "bell.slash.fill")
+                        .font(.system(size: 10))
+                    Text(store.snoozed
+                         ? L.t("勿扰模式已开启，暂停弹窗提醒", "Snoozed · reminders paused")
+                         : L.t("已静音，仅在列表静默更新", "Muted · silent updates only"))
+                        .font(.system(size: 10.5))
+                    Spacer()
+                    Button(L.t("恢复", "Resume")) {
+                        store.muted = false
+                        store.snoozeUntil = nil
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.92, green: 0.52, blue: 0.12))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
+            }
+
+            Divider().opacity(0.6)
 
             if store.sessions.isEmpty {
-                VStack(spacing: 6) {
-                    Text(L.t("今日宜休息", "Nothing running"))
-                        .font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
-                    Text(L.t("没有会话在跑，喝口水吧", "Time for a break"))
-                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                VStack(spacing: 8) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(width: 40, height: 40)
+                        Image(systemName: "cup.and.saucer.fill")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundStyle(.secondary.opacity(0.8))
+                    }
+                    VStack(spacing: 3) {
+                        Text(L.t("今日宜休息", "Nothing running"))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.82))
+                        Text(L.t("没有会话在跑，喝口水吧", "All agents are idle"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-                .frame(maxWidth: .infinity).padding(.vertical, 30)
+                .frame(maxWidth: .infinity).padding(.vertical, 36)
             } else {
                 if SnapshotFlag.active {
                     sessionList
                 } else {
-                    ScrollView { sessionList }.frame(maxHeight: 424)
+                    ScrollView { sessionList }.frame(maxHeight: 450)
                 }
             }
 
-            Divider()
+            Divider().opacity(0.6)
 
-            HStack(spacing: 10) {
-                Button(action: onClear) {
-                    Text(L.t("清除", "Clear")).font(.system(size: 11))
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                FooterActionButton(icon: "checkmark.circle", label: L.t("清除已读", "Clear"), action: onClear)
+                    .opacity(actionSessions.isEmpty ? 0.42 : 1.0)
+                    .disabled(actionSessions.isEmpty)
                 Spacer()
-                Button(action: { SettingsWindowController.shared.show() }) {
-                    Text(L.t("设置", "Settings")).font(.system(size: 11))
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
-                Button(action: onMute) {
-                    Text(store.muted ? L.t("已静音", "Muted") : L.t("静音", "Mute")).font(.system(size: 11))
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
-                Button(action: { NSApp.terminate(nil) }) {
-                    Text(L.t("退出", "Quit")).font(.system(size: 11))
-                }.buttonStyle(.plain).foregroundStyle(.secondary)
+                FooterActionButton(
+                    icon: store.muted ? "bell.slash.fill" : "bell.slash",
+                    label: store.muted ? L.t("已静音", "Muted") : L.t("静音", "Mute"),
+                    active: store.muted,
+                    action: onMute
+                )
+                FooterActionButton(icon: "gearshape", label: L.t("设置", "Settings")) {
+                    SettingsWindowController.shared.show()
+                }
+                FooterActionButton(icon: "power", label: L.t("退出", "Quit")) {
+                    NSApp.terminate(nil)
+                }
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
+            .padding(.horizontal, 8).padding(.vertical, 6)
         }
-        .frame(width: 340)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .frame(width: 372)
+        .background(.regularMaterial)
     }
 }
 
 struct RowView: View {
     let session: Session
+    var onJump: () -> Void = {}
+    var onDismiss: (() -> Void)? = nil
+    @State private var hovering = false
+    @State private var dismissHover = false
 
     var stateColor: Color {
         switch session.state {
-        case .needs: return .orange
-        case .done: return .green
-        case .working: return Color.secondary
+        case .needs: return Color(red: 0.96, green: 0.56, blue: 0.14)
+        case .done: return Color(red: 0.18, green: 0.76, blue: 0.44)
+        case .working: return Color(red: 0.30, green: 0.56, blue: 0.96)
         }
     }
 
     var stateText: String {
         switch session.state {
         case .needs:
-            // 「需要你」的具体原因很多，挑最准的那个词
             if session.detail.hasPrefix(L.t("等待批准", "Waiting for approval")) { return L.t("待批准", "Approval") }
             if session.detail.hasPrefix(L.t("等待回答", "Waiting for your reply")) { return L.t("待回答", "Reply") }
             if session.detail.hasPrefix(L.t("等待授权", "Waiting for permission")) { return L.t("待授权", "Permission") }
@@ -2411,42 +2731,135 @@ struct RowView: View {
         return session.host == L.t("终端", "Terminal") ? "" : session.host
     }
 
-    var subtitle: String {
+    var displayTitle: String {
+        if let t = session.title, !t.isEmpty {
+            // 若标题本身是裸文件路径且项目名更清晰，则用项目名作主标题
+            if t.hasPrefix("/") && !session.project.isEmpty {
+                return session.project
+            }
+            return t
+        }
+        return session.project
+    }
+
+    var metaText: String {
         var parts = [agentLabel(session.agent)]
         if !hostShort.isEmpty { parts.append(hostShort) }
-        parts.append(stateText)
+        if !session.project.isEmpty && session.project != displayTitle {
+            parts.append(session.project)
+        }
         return parts.joined(separator: " · ")
     }
 
+    var cleanedDetail: String {
+        cleanPreviewText(session.detail)
+    }
+
+    private var cardBackground: Color {
+        if hovering {
+            return session.state == .needs ? stateColor.opacity(0.11) : Color.primary.opacity(0.085)
+        }
+        if session.state == .needs {
+            return stateColor.opacity(0.065)
+        }
+        return Color.primary.opacity(session.state == .working ? 0.03 : 0.045)
+    }
+
+    private var cardBorder: Color {
+        if hovering {
+            return session.state == .needs ? stateColor.opacity(0.42) : Color.primary.opacity(0.14)
+        }
+        if session.state == .needs {
+            return stateColor.opacity(0.22)
+        }
+        return Color.primary.opacity(0.055)
+    }
+
     var body: some View {
-        HStack(spacing: 9) {
-            RoundedRectangle(cornerRadius: 5)
-                .fill(agentColor(session.agent).opacity(0.16))
-                .frame(width: 22, height: 22)
-                .overlay(Text(agentInitial(session.agent))
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(agentColor(session.agent)))
-            VStack(alignment: .leading, spacing: 1) {
-                Text(session.title ?? session.project)
-                    .font(.system(size: 12, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                HStack(spacing: 4) {
-                    Circle().fill(stateColor).frame(width: 5, height: 5)
-                    Text(subtitle)
-                        .font(.system(size: 10)).foregroundStyle(.secondary)
+        HStack(spacing: 10) {
+            // 左侧柔和状态竖条：needs / done 强化视觉优先级
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(session.state == .working ? Color.clear : stateColor.opacity(0.88))
+                .frame(width: 2.5, height: 30)
+
+            // Agent 原生应用图标（未安装时自动回退到首字母徽标）
+            AgentIconView(agent: session.agent, size: 30)
+
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(displayTitle)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    HStack(spacing: 5) {
+                        if hovering, let onDismiss {
+                            Button(action: onDismiss) {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundStyle(dismissHover ? .primary : .secondary)
+                                    .frame(width: 16, height: 16)
+                                    .background(Circle().fill(Color.primary.opacity(dismissHover ? 0.14 : 0.07)))
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { dismissHover = $0 }
+                            .help(L.t("忽略此条", "Dismiss"))
+                        } else if hovering {
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(relTime(session.updated))
+                            .font(.system(size: 10, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(.tertiary)
+                    }
                 }
-                if !session.detail.isEmpty {
-                    Text(session.detail).font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
+
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        PulsingDot(color: stateColor, active: session.state == .working)
+                        Text(stateText)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(stateColor)
+                    }
+                    .padding(.leading, 4)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Capsule().fill(stateColor.opacity(0.12)))
+
+                    Text(metaText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                if !cleanedDetail.isEmpty {
+                    Text(cleanedDetail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary.opacity(0.82))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
-            Spacer(minLength: 4)
-            Text(relTime(session.updated)).font(.system(size: 10)).foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, 8).padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-        .contentShape(Rectangle())
+        .padding(.leading, 6)
+        .padding(.trailing, 10)
+        .padding(.vertical, 8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(cardBorder, lineWidth: 0.65)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture { onJump() }
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
     }
 
     func relTime(_ d: Date) -> String {
@@ -2711,26 +3124,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let p = popover, p.isShown {
             p.performClose(nil); popover = nil; return
         }
+        guard let button = statusItem?.button else { return }
         let p = NSPopover()
         p.behavior = .transient
+        p.animates = false
         p.contentViewController = NSHostingController(rootView: PanelView(
             store: store,
             onJump: { [weak self] s in self?.jump(to: s) },
             onClear: { [weak self] in self?.store.clearDone() },
             onMute: { [weak self] in self?.store.muted.toggle() }
         ))
-        p.show(relativeTo: statusItem.button!.bounds, of: statusItem.button!, preferredEdge: .minY)
-        popover = p
         NSApp.activate(ignoringOtherApps: true)
+        p.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover = p
+        positionPopover(p)
+        // AppKit 在 show 之后可能还会按自己的判断归位一次，稍后再贴一次
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self, weak p] in
+            guard let self, let p, p.isShown else { return }
+            self.positionPopover(p)
+        }
     }
+
+    /// macOS 26 + 多屏时 NSPopover 常把面板丢到错误屏幕或屏幕中部；
+    /// 优先跟随鼠标所在的屏幕（防止在副屏点击菜单栏时被瞬移回主屏）
+    func positionPopover(_ p: NSPopover) {
+        guard let button = statusItem?.button,
+              let pw = p.contentViewController?.view.window else { return }
+        let mouse = NSEvent.mouseLocation
+        let mouseScreen = NSScreen.screens.first { $0.frame.contains(mouse) }
+        let btnRect: NSRect? = button.window.map { $0.convertToScreen(button.convert(button.bounds, to: nil)) }
+        let btnScreen = btnRect.flatMap { r in NSScreen.screens.first { $0.frame.contains(NSPoint(x: r.midX, y: r.midY)) } }
+
+        let screen: NSScreen?
+        let anchorX: CGFloat
+        let anchorBottomY: CGFloat
+
+        if let br = btnRect, let bs = btnScreen, mouseScreen == nil || bs == mouseScreen {
+            // 鼠标和状态栏按钮在同一块屏：精准贴在按钮正下方
+            screen = bs
+            anchorX = br.midX
+            anchorBottomY = br.minY
+        } else if let ms = mouseScreen {
+            // 鼠标在另一块屏（副屏点菜单栏或快捷键呼出）：贴在该屏菜单栏正下方、对齐鼠标 X
+            screen = ms
+            anchorX = mouse.x
+            anchorBottomY = ms.visibleFrame.maxY
+        } else {
+            screen = NSScreen.main
+            anchorX = (screen?.visibleFrame.maxX ?? 1200) - 200
+            anchorBottomY = screen?.visibleFrame.maxY ?? 800
+        }
+
+        var f = pw.frame
+        if let vf = screen?.visibleFrame, f.width > 0 {
+            f.origin.x = min(max(anchorX - f.width / 2, vf.minX + 8), vf.maxX - f.width - 8)
+            f.origin.y = anchorBottomY - f.height - 6
+            if f.origin.y < vf.minY + 8 { f.origin.y = vf.minY + 8 }
+            pw.setFrameOrigin(f.origin)
+        }
+    }
+
 
     func jump(to s: Session) {
         store.ack(s.id)
         popover?.performClose(nil); popover = nil
-        guard let bid = s.bundleId, !bid.isEmpty,
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bid).first
-        else { return }
-        app.activate(options: [.activateAllWindows])
+        let candidateBids: [String]
+        if s.agent == "dsh" || s.bundleId == "com.deepseek.dsh" {
+            candidateBids = ["dsh-tauri", "com.deepseek.dsh", "com.deepseek.harness"]
+        } else if let bid = s.bundleId, !bid.isEmpty {
+            candidateBids = [bid]
+        } else {
+            return
+        }
+        let matchingApps = candidateBids.flatMap { NSRunningApplication.runningApplications(withBundleIdentifier: $0) }
+        guard let app = matchingApps.first(where: { $0.activationPolicy == .regular }) ?? matchingApps.first else { return }
+        let bid = app.bundleIdentifier ?? candidateBids[0]
+        app.unhide()
+        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
         let vscodeLike = ["com.microsoft.VSCode", "com.googlecode.iterm2", "com.apple.Terminal",
                           "dev.warp.Warp-Stable", "com.mitchellh.ghostty"]
         if vscodeLike.contains(bid), !s.cwd.isEmpty,
@@ -2738,6 +3208,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)],
                                     withApplicationAt: appURL,
                                     configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+        } else if let appURL = app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { _, _ in }
         }
     }
 }
