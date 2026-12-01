@@ -1823,6 +1823,57 @@ final class SettingsModel: ObservableObject {
     }
 }
 
+/// 设置页 / 诊断页与面板共用的视觉原语
+struct SectionTitle: View {
+    let text: String
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 4)
+    }
+}
+
+struct SettingsCard<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) { content }
+            .padding(.horizontal, 11).padding(.vertical, 9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(0.045))
+            )
+    }
+}
+
+/// 面板 footer 那种图标 + 文字的小按钮，设置页里也用同一套
+struct MiniLink: View {
+    let icon: String
+    let label: String
+    var tint: Color = .accentColor
+    var weight: Font.Weight = .medium
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 9.5, weight: .medium))
+                Text(label).font(.system(size: 10.5, weight: weight))
+            }
+            .foregroundStyle(hovering ? tint : tint.opacity(0.85))
+            .padding(.horizontal, 6).padding(.vertical, 3)
+            .background(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(hovering ? tint.opacity(0.13) : Color.clear)
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+    }
+}
+
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
 
@@ -1835,207 +1886,218 @@ struct SettingsView: View {
         }
     }
 
+    /// 设置页里一行：左边说明、右边控件
+    private func row<Content: View>(_ title: String, @ViewBuilder trailing: () -> Content) -> some View {
+        HStack(spacing: 8) {
+            Text(title).font(.system(size: 11.5))
+            Spacer(minLength: 8)
+            trailing()
+        }
+        .padding(.vertical, 4)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(L.t("提醒", "Reminders")).font(.system(size: 13, weight: .semibold))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                remindersSection
+                remoteSection
+                pathsSection
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, SnapshotFlag.active ? 10 : 26)   // 真机上让开左上角窗口按钮
+            .padding(.bottom, 14)
+        }
+        .background(.regularMaterial)
+        .frame(width: 480, height: 620)
+    }
+
+    // MARK: 提醒
+    private var remindersSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SectionTitle(text: L.t("提醒", "Reminders"))
                 Spacer()
-                Button(action: {
+                MiniLink(icon: "bell.badge", label: L.t("试一下提醒", "Try a reminder")) {
                     NotificationCenter.default.post(name: .agentsDoneTestPill, object: nil)
-                }) {
-                    Text(L.t("试一下提醒", "Try a reminder")).font(.system(size: 12))
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(Color.accentColor)
-                .help(L.t("弹出两条示例提醒，确认声音和浮窗是否正常", "Pops two sample reminders so you can check the sound and the pill"))
+                .help(L.t("弹出两条示例提醒，确认声音和浮窗是否正常",
+                          "Pops two sample reminders so you can check the sound and the pill"))
             }
-            .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 4)
-
-            Text(L.t("会依次弹出两条示例（完成 + 待批准），用来确认提醒是否正常；点一下浮窗会跳到对应会话。",
-                           "Pops two samples (finished + needs approval) so you can check that reminders work. Clicking a pill jumps to that session."))
-                .font(.system(size: 11)).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16).padding(.bottom, 8)
-
-            HStack(spacing: 8) {
-                Text(L.t("提示音", "Sound")).font(.system(size: 12))
-                Picker("", selection: $model.sound) {
-                    Text("Glass").tag("Glass")
-                    Text("Ping").tag("Ping")
-                    Text("Tink").tag("Tink")
-                    Text("Submarine").tag("Submarine")
-                    Text(L.t("无（静音）", "None (silent)")).tag("")
-                }
-                .labelsHidden().frame(width: 116)
-                .onChange(of: model.sound) { v in
-                    model.persist()
-                    NSSound(named: v)?.play()
-                }
-                Spacer()
-                if model.snoozing {
-                    Button(L.t("取消静音", "Un-snooze")) {
-                        NotificationCenter.default.post(name: .agentsDoneSnooze, object: nil,
-                                                        userInfo: ["minutes": 0])
-                        model.snoozing = false
+            SettingsCard {
+                row(L.t("提示音", "Sound")) {
+                    Picker("", selection: $model.sound) {
+                        Text("Glass").tag("Glass")
+                        Text("Ping").tag("Ping")
+                        Text("Tink").tag("Tink")
+                        Text("Submarine").tag("Submarine")
+                        Text(L.t("无（静音）", "None (silent)")).tag("")
                     }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.accentColor)
-                } else {
-                    Button(L.t("静音 30 分钟", "Snooze 30 min")) {
-                        NotificationCenter.default.post(name: .agentsDoneSnooze, object: nil,
-                                                        userInfo: ["minutes": 30])
-                        model.snoozing = true
+                    .labelsHidden().frame(width: 108)
+                    .controlSize(.small)
+                    .onChange(of: model.sound) { v in
+                        model.persist()
+                        NSSound(named: v)?.play()
                     }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.accentColor)
                 }
-            }
-            .padding(.horizontal, 16).padding(.bottom, 6)
-
-            Toggle(isOn: $model.hotkey) {
-                Text(L.t("全局快捷键 Option+Command+A 打开列表", "Option+Command+A opens the list")).font(.system(size: 12))
-            }
-            .toggleStyle(.switch).controlSize(.mini)
-            .onChange(of: model.hotkey) { _ in model.persist() }
-            .padding(.horizontal, 16).padding(.bottom, 10)
-
-            Divider()
-
-            HStack(spacing: 6) {
-                Text(L.t("远程（SSH）", "Remote (SSH)")).font(.system(size: 13, weight: .semibold))
-                Spacer()
-            }
-            .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 6)
-
-            Text(L.t("只增量读取远端的会话日志（每轮几百字节），不会下载任何文件；安装 hooks 时脚本经 stdin 送入，远端不落地脚本。",
-                           "Tails only new bytes of the remote session logs (a few hundred per turn) and downloads nothing. When installing hooks the script arrives over stdin and never touches the remote disk."))
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-
-            Toggle(isOn: Binding(get: { model.followVSCode },
-                                 set: { model.followVSCode = $0; model.persist() })) {
-                Text(L.t("自动跟随 VS Code 当前远程连接", "Follow the current VS Code remote")).font(.system(size: 12))
-            }
-            .toggleStyle(.switch)
-            .padding(.horizontal, 16).padding(.top, 10)
-
-            HStack(spacing: 8) {
-                Text(L.t("主机（来自 \(VSCodeConfig.sshConfigFile.replacingOccurrences(of: NSHomeDirectory(), with: "~"))）",
-                                            "Hosts (from \(VSCodeConfig.sshConfigFile.replacingOccurrences(of: NSHomeDirectory(), with: "~")))"))
-                    .font(.system(size: 11)).foregroundStyle(.secondary)
-                Spacer()
-                Button(L.t("刷新", "Refresh")) { model.reload() }.buttonStyle(.plain)
-                    .font(.system(size: 11)).foregroundStyle(.blue)
-                Button(L.t("编辑配置", "Edit config")) {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: VSCodeConfig.sshConfigFile))
-                }.buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.blue)
-            }
-            .padding(.horizontal, 16).padding(.top, 12).padding(.bottom, 4)
-
-            ScrollView {
-                VStack(spacing: 0) {
-                    if model.available.isEmpty {
-                        Text(L.t("没读到主机。检查上面的配置文件，或用下面的手动添加。", "No hosts found. Check the config file above, or add one below."))
-                            .font(.system(size: 11)).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 16).padding(.vertical, 8)
-                    }
-                    ForEach(model.allHosts, id: \.self) { host in
-                        HStack(spacing: 7) {
-                            Circle().fill(dot(host)).frame(width: 6, height: 6)
-                            Toggle(isOn: Binding(get: { model.isEnabled(host) },
-                                                 set: { model.setEnabled(host, $0) })) {
-                                Text(host).font(.system(size: 11.5)).lineLimit(1)
-                            }
-                            .toggleStyle(.checkbox)
-                            if host == model.currentRemote {
-                                Text(L.t("当前 VS Code", "current VS Code"))
-                                    .font(.system(size: 9)).foregroundStyle(.secondary)
-                                    .padding(.horizontal, 4).padding(.vertical, 1)
-                                    .background(Color.secondary.opacity(0.12))
-                                    .clipShape(RoundedRectangle(cornerRadius: 3))
-                            }
-                            Spacer(minLength: 0)
+                row(L.t("静音", "Mute")) {
+                    if model.snoozing {
+                        MiniLink(icon: "bell", label: L.t("取消静音", "Un-snooze")) {
+                            NotificationCenter.default.post(name: .agentsDoneSnooze, object: nil,
+                                                            userInfo: ["minutes": 0])
+                            model.snoozing = false
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 16).padding(.vertical, 3)
+                    } else {
+                        MiniLink(icon: "bell.slash", label: L.t("静音 30 分钟", "Snooze 30 min")) {
+                            NotificationCenter.default.post(name: .agentsDoneSnooze, object: nil,
+                                                            userInfo: ["minutes": 30])
+                            model.snoozing = true
+                        }
                     }
                 }
-                .padding(.vertical, 4)
-            }
-            .frame(maxHeight: 150)
-
-            HStack(spacing: 6) {
-                TextField(L.t("手动添加主机（ssh 别名）", "Add a host (ssh alias)"), text: $model.customHost)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 11))
-                    .onSubmit { model.addCustom() }
-                Button(L.t("添加", "Add")) { model.addCustom() }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.blue)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-
-            Divider()
-
-            HStack(spacing: 8) {
-                Button(L.t("测试连接", "Test")) { model.testAll() }.buttonStyle(.plain)
-                    .font(.system(size: 11.5)).foregroundStyle(.blue)
-                Button(L.t("安装 Claude hooks", "Install Claude hooks")) { model.installAll() }.buttonStyle(.plain)
-                    .font(.system(size: 11.5)).foregroundStyle(.blue)
-                Button(L.t("移除", "Remove")) { model.removeAll() }.buttonStyle(.plain)
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
-                Spacer()
-                if !model.busy.isEmpty {
-                    Text(model.busy).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                row(L.t("快捷键", "Shortcut")) {
+                    Text("Option+Command+A")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Toggle("", isOn: $model.hotkey)
+                        .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                        .onChange(of: model.hotkey) { _ in model.persist() }
                 }
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+        }
+    }
+
+    // MARK: 远程
+    private var remoteSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionTitle(text: L.t("远程（SSH）", "Remote (SSH)"))
+
+            SettingsCard {
+                row(L.t("跟随 VS Code 当前远程", "Follow the current VS Code remote")) {
+                    Toggle("", isOn: Binding(get: { model.followVSCode },
+                                             set: { model.followVSCode = $0; model.persist() }))
+                        .toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                }
+
+                HStack(spacing: 6) {
+                    Text(L.t("主机（来自 \(VSCodeConfig.sshConfigFile.replacingOccurrences(of: NSHomeDirectory(), with: "~"))）",
+                             "Hosts (from \(VSCodeConfig.sshConfigFile.replacingOccurrences(of: NSHomeDirectory(), with: "~")))"))
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                    Spacer()
+                    MiniLink(icon: "arrow.clockwise", label: L.t("刷新", "Refresh")) { model.reload() }
+                    MiniLink(icon: "square.and.pencil", label: L.t("编辑配置", "Edit config")) {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: VSCodeConfig.sshConfigFile))
+                    }
+                }
+                .padding(.top, 6).padding(.bottom, 2)
+
+                if model.available.isEmpty {
+                    Text(L.t("没读到主机。检查上面的配置文件，或用下面的手动添加。",
+                             "No hosts found. Check the config file above, or add one below."))
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                        .padding(.vertical, 6)
+                } else {
+                    ScrollView {
+                        VStack(spacing: 1) {
+                            ForEach(model.allHosts, id: \.self) { host in
+                                HStack(spacing: 7) {
+                                    Circle().fill(dot(host)).frame(width: 5.5, height: 5.5)
+                                    Toggle(isOn: Binding(get: { model.isEnabled(host) },
+                                                         set: { model.setEnabled(host, $0) })) {
+                                        Text(host).font(.system(size: 11)).lineLimit(1)
+                                    }
+                                    .toggleStyle(.checkbox)
+                                    if host == model.currentRemote {
+                                        Text(L.t("当前", "current"))
+                                            .font(.system(size: 9)).foregroundStyle(.secondary)
+                                            .padding(.horizontal, 4).padding(.vertical, 1)
+                                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 132)
+                }
+
+                HStack(spacing: 6) {
+                    TextField(L.t("手动添加主机（ssh 别名）", "Add a host (ssh alias)"), text: $model.customHost)
+                        .textFieldStyle(.roundedBorder).controlSize(.small)
+                        .font(.system(size: 11))
+                        .onSubmit { model.addCustom() }
+                    MiniLink(icon: "plus", label: L.t("添加", "Add")) { model.addCustom() }
+                }
+                .padding(.top, 6)
+
+                Divider().padding(.vertical, 7)
+
+                HStack(spacing: 4) {
+                    MiniLink(icon: "bolt.horizontal", label: L.t("测试连接", "Test")) { model.testAll() }
+                    MiniLink(icon: "chevron.down.circle", label: L.t("安装 Claude hooks", "Install Claude hooks")) { model.installAll() }
+                    MiniLink(icon: "trash", label: L.t("移除", "Remove"), tint: .secondary) { model.removeAll() }
+                    Spacer()
+                    if !model.busy.isEmpty {
+                        Text(model.busy).font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Text(L.t("只增量读取远端的会话日志，不会下载任何文件；脚本经 stdin 送入，远端不落地。",
+                     "Only tails new bytes of the remote logs and downloads nothing; the script arrives over stdin and never touches the remote disk."))
+                .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 4)
 
             if !model.message.isEmpty {
                 ScrollView {
                     Text(model.message)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10, design: .monospaced))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                 }
-                .frame(maxHeight: 90)
-                .padding(.horizontal, 16).padding(.bottom, 12)
+                .frame(maxHeight: 80)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.04)))
             }
+        }
+    }
 
-            Divider()
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(L.t("数据目录", "Data directories")).font(.system(size: 12, weight: .semibold))
-                    Spacer()
-                    Button(L.t("诊断", "Diagnostics")) { DiagnosticsWindowController.shared.show() }
-                        .buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(.blue)
-                    Button(L.t("打开配置文件", "Open config")) {
-                        NSWorkspace.shared.open(URL(fileURLWithPath: ConfigStore.path))
-                    }
-                    .buttonStyle(.plain).font(.system(size: 10.5)).foregroundStyle(.blue)
+    // MARK: 数据目录
+    private var pathsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                SectionTitle(text: L.t("数据目录", "Data directories"))
+                Spacer()
+                MiniLink(icon: "stethoscope", label: L.t("诊断", "Diagnostics")) {
+                    DiagnosticsWindowController.shared.show()
                 }
+                MiniLink(icon: "doc.text", label: L.t("配置文件", "Config file")) {
+                    NSWorkspace.shared.open(URL(fileURLWithPath: ConfigStore.path))
+                }
+            }
+            SettingsCard {
                 ForEach(AgentPaths.labels, id: \.key) { item in
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(item.title)
                             .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                            .frame(width: 116, alignment: .leading)
+                            .frame(width: 112, alignment: .leading)
                         Text(AgentPaths.pretty(AgentPaths.base(item.key)))
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.primary)
                             .lineLimit(1).truncationMode(.middle)
                             .textSelection(.enabled)
                         Spacer(minLength: 0)
                     }
+                    .padding(.vertical, 2)
                 }
-                HStack(spacing: 6) {
-                    Text(L.t("DSH 解释器", "DSH runtime"))
+                HStack(spacing: 8) {
+                    Text("DSH runtime")
                         .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                        .frame(width: 116, alignment: .leading)
+                        .frame(width: 112, alignment: .leading)
                     if let node = DSHLogReader.nodePath {
                         Text(AgentPaths.pretty(node))
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.primary)
                             .lineLimit(1).truncationMode(.middle)
                             .textSelection(.enabled)
                     } else {
@@ -2044,13 +2106,13 @@ struct SettingsView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                Text(L.t("改完保存即生效，不用重启；写错路径会当作没有该 Agent。",
-                       "Changes apply once saved, no restart needed; a wrong path is treated as \"agent not installed\"."))
-                    .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                .padding(.vertical, 2)
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+            Text(L.t("改完保存即生效，不用重启；写错路径会当作没有该 Agent。",
+                     "Changes apply once saved, no restart needed; a wrong path is treated as \"agent not installed\"."))
+                .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+                .padding(.horizontal, 4)
         }
-        .frame(width: 480, height: 640)
     }
 }
 
@@ -2176,70 +2238,98 @@ struct DiagnosticsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                Text(L.t("诊断", "Diagnostics")).font(.system(size: 13, weight: .semibold))
+            HStack {
+                SectionTitle(text: L.t("诊断", "Diagnostics"))
                 Spacer()
-                Button(copied ? L.t("已复制", "Copied") : L.t("复制诊断信息", "Copy diagnostics")) {
+                MiniLink(icon: copied ? "checkmark" : "doc.on.doc",
+                         label: copied ? L.t("已复制", "Copied") : L.t("复制诊断信息", "Copy diagnostics")) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(Diagnostics.text(), forType: .string)
                     copied = true
                 }
-                .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(Color.accentColor)
             }
-            .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 4)
+            .padding(.horizontal, 4)
 
             Text(L.t("显示本机实际能不能读到每个 Agent 的数据。说「没提醒」时先看这里。",
-                 "Shows whether each agent's data is actually readable here. Start here when a reminder does not show up."))
-                .font(.system(size: 11)).foregroundStyle(.secondary)
+                     "Shows whether each agent's data is actually readable here. Start here when a reminder does not show up."))
+                .font(.system(size: 10)).foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16).padding(.bottom, 10)
-
-            Divider()
+                .padding(.horizontal, 4).padding(.top, 4).padding(.bottom, 8)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 9) {
-                    ForEach(Array(rows.enumerated()), id: \.offset) { _, r in
-                        HStack(alignment: .top, spacing: 7) {
-                            Circle()
-                                .fill(r.ok ? Color.green : Color.orange)
-                                .frame(width: 7, height: 7)
-                                .padding(.top, 4)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(r.title).font(.system(size: 11.5, weight: .medium))
-                                Text(r.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 12) {
+                    SettingsCard {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { idx, r in
+                            if idx > 0 { Divider().padding(.vertical, 6) }
+                            HStack(alignment: .top, spacing: 7) {
+                                Circle()
+                                    .fill(r.ok ? Color(red: 0.18, green: 0.76, blue: 0.44) : Color(red: 0.96, green: 0.56, blue: 0.14))
+                                    .frame(width: 5.5, height: 5.5)
+                                    .padding(.top, 4)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(r.title).font(.system(size: 11.5, weight: .medium))
+                                    Text(r.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .textSelection(.enabled)
+                                }
+                                Spacer(minLength: 0)
                             }
-                            Spacer(minLength: 0)
                         }
                     }
-                    Divider().padding(.vertical, 2)
-                    ForEach(AgentPaths.labels, id: \.key) { item in
-                        HStack(spacing: 6) {
-                            Text(item.title)
-                                .font(.system(size: 10.5)).foregroundStyle(.secondary)
-                                .frame(width: 120, alignment: .leading)
-                            Text(AgentPaths.pretty(AgentPaths.base(item.key)))
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .lineLimit(1).truncationMode(.middle)
-                                .textSelection(.enabled)
-                            Spacer(minLength: 0)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        SectionTitle(text: L.t("数据目录", "Data directories"))
+                        SettingsCard {
+                            ForEach(AgentPaths.labels, id: \.key) { item in
+                                HStack(spacing: 8) {
+                                    Text(item.title)
+                                        .font(.system(size: 10.5)).foregroundStyle(.secondary)
+                                        .frame(width: 116, alignment: .leading)
+                                    Text(AgentPaths.pretty(AgentPaths.base(item.key)))
+                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .lineLimit(1).truncationMode(.middle)
+                                        .textSelection(.enabled)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 2)
+                            }
                         }
                     }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
+                .padding(.horizontal, 4)
             }
 
-            Divider()
+            Divider().padding(.vertical, 8)
+
             HStack {
-                Button(L.t("重新检查", "Check again")) { rows = Diagnostics.rows() }
-                    .buttonStyle(.plain).font(.system(size: 11)).foregroundStyle(.blue)
+                MiniLink(icon: "arrow.clockwise", label: L.t("重新检查", "Check again")) {
+                    rows = demo ? Diagnostics.demoRows : Diagnostics.rows()
+                }
                 Spacer()
             }
-            .padding(.horizontal, 16).padding(.vertical, 10)
+            .padding(.horizontal, 4)
         }
-        .frame(width: 420, height: 460)
+        .padding(.horizontal, 12).padding(.top, SnapshotFlag.active ? 10 : 26).padding(.bottom, 12)
+        .background(.regularMaterial)
+        .frame(width: 440, height: 470)
         .onAppear { if rows.isEmpty { rows = demo ? Diagnostics.demoRows : Diagnostics.rows() } }
     }
+}
+
+/// 设置页 / 诊断页统一的窗口外观：隐藏标题栏、内容铺满、材质背景
+func makeUtilityWindow<Content: View>(_ content: Content, size: CGSize, title: String) -> NSWindow {
+    let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                     styleMask: [.titled, .closable, .fullSizeContentView],
+                     backing: .buffered, defer: false)
+    w.title = title
+    w.titleVisibility = .hidden
+    w.titlebarAppearsTransparent = true
+    w.isMovableByWindowBackground = true
+    w.backgroundColor = .clear
+    w.contentViewController = NSHostingController(rootView: content)
+    w.isReleasedWhenClosed = false
+    w.center()
+    return w
 }
 
 final class DiagnosticsWindowController {
@@ -2248,14 +2338,8 @@ final class DiagnosticsWindowController {
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 420, height: 460),
-                             styleMask: [.titled, .closable],
-                             backing: .buffered, defer: false)
-            w.title = L.t("AgentsDone · 诊断", "AgentsDone · Diagnostics")
-            w.contentViewController = NSHostingController(rootView: DiagnosticsView())
-            w.isReleasedWhenClosed = false
-            w.center()
-            window = w
+            window = makeUtilityWindow(DiagnosticsView(), size: CGSize(width: 440, height: 470),
+                                       title: L.t("AgentsDone · 诊断", "AgentsDone · Diagnostics"))
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -2268,14 +2352,9 @@ final class SettingsWindowController {
 
     func show() {
         if window == nil {
-            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 516),
-                             styleMask: [.titled, .closable],
-                             backing: .buffered, defer: false)
-            w.title = L.t("AgentsDone · 远程设置", "AgentsDone · Remote")
-            w.contentViewController = NSHostingController(rootView: SettingsView(model: SettingsModel()))
-            w.isReleasedWhenClosed = false
-            w.center()
-            window = w
+            window = makeUtilityWindow(SettingsView(model: SettingsModel()),
+                                       size: CGSize(width: 480, height: 620),
+                                       title: L.t("AgentsDone · 设置", "AgentsDone · Settings"))
         }
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -3319,14 +3398,14 @@ enum Snapshot {
     static func renderDiag(path: String) {
         SnapshotFlag.active = true
         let content = DiagnosticsView(demo: true).background(Color(NSColor.windowBackgroundColor))
-        legacyPNG(content, size: CGSize(width: 420, height: 460), to: path)
+        legacyPNG(content, size: CGSize(width: 440, height: 470), to: path)
     }
 
     @MainActor
     static func renderSettings(path: String) {
         let model = SettingsModel(demo: true)
         let content = SettingsView(model: model).background(Color(NSColor.windowBackgroundColor))
-        legacyPNG(content, size: CGSize(width: 480, height: 640), to: path)
+        legacyPNG(content, size: CGSize(width: 480, height: 620), to: path)
     }
 
     @MainActor
