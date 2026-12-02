@@ -2384,6 +2384,11 @@ final class SettingsWindowController {
 /// 非激活面板第一次点击会被"激活窗口"吃掉，导致要点两下才有反应
 final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var focusRingType: NSFocusRingType {
+        get { .none }
+        // 无边框小窗里画聚焦环会在胶囊外面套一个方框
+        set { _ = newValue }
+    }
 }
 
 final class PillController {
@@ -2535,6 +2540,10 @@ struct PillView: View {
                 lineWidth: 0.75
             )
         )
+        // 窗口尺寸取自内容的 fittingSize。不留出余量的话，胶囊的阴影会被
+        // 窗口边缘切平，看上去就是"圆的胶囊套了个方框"。这里留出阴影空间。
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
     }
 }
 
