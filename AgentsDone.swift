@@ -532,6 +532,9 @@ final class CodexWatcher {
         offsets[path] = size
         loadMeta(path)
         // 历史事件不补发，但"正在跑"的会话要立刻出现在列表里（working 不响铃）
+        // 只有最近还在写的才算在跑：崩掉或早就不动的会话不会永远挂在"运行中"
+        let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? nil
+        guard let mtime, Date().timeIntervalSince(mtime) < 900 else { return }
         guard tailState(path) == "working" else { return }
         let info = meta[path] ?? ("", L.t("终端", "Terminal"), "", "")
         let sid = URL(fileURLWithPath: path).lastPathComponent
@@ -548,20 +551,26 @@ final class CodexWatcher {
         guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? fh.close() }
         let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
-        try? fh.seek(toOffset: UInt64(max(0, size - 200_000)))
-        let data = fh.readDataToEndOfFile()
-        var st: String?
-        for line in data.split(separator: 0x0A) {
-            guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
-                  obj["type"] as? String == "event_msg",
-                  let payload = obj["payload"] as? [String: Any],
-                  let kind = payload["type"] as? String else { continue }
-            if kind == "task_complete" { st = "done" }
-            else if kind == "task_started" { st = "working" }
-            else if CodexNeeds.requestKinds.contains(kind) { st = "needs" }
-            else if kind == "turn_aborted" || kind == "error" { st = "done" }
+        // 一轮对话可能跑很久，task_started 会被埋到很前面。窗口从小到大试，
+        // 直到找到决定状态的那个事件（这一轮开始还是结束）。
+        for window in [200_000, 1_000_000, 4_000_000, 16_000_000] {
+            try? fh.seek(toOffset: UInt64(max(0, size - window)))
+            guard let data = try? fh.readToEnd() else { return nil }
+            var st: String?
+            for line in data.split(separator: 0x0A) {
+                guard let obj = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                      obj["type"] as? String == "event_msg",
+                      let payload = obj["payload"] as? [String: Any],
+                      let kind = payload["type"] as? String else { continue }
+                if kind == "task_complete" { st = "done" }
+                else if kind == "task_started" { st = "working" }
+                else if CodexNeeds.requestKinds.contains(kind) { st = "needs" }
+                else if kind == "turn_aborted" || kind == "error" { st = "done" }
+            }
+            if let st { return st }
+            if window >= size { return nil }
         }
-        return st ?? "working"
+        return nil
     }
 
     private func loadMeta(_ path: String) {

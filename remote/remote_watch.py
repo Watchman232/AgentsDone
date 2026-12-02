@@ -268,29 +268,38 @@ def codex_tail_state(path):
     """
     try:
         size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            f.seek(max(0, size - 200000))
-            tail = f.read().decode("utf-8", "ignore")
     except Exception:
         return None
-    st = None
-    for line in tail.splitlines():
-        if '"event_msg"' not in line:
-            continue
+    # 一轮对话可能跑很久，task_started 会被埋到很前面。窗口从小到大试，
+    # 直到找到"边界事件"为止；只看尾部会把长回合误判成未知，
+    # 于是运行中的会话在重连后不显示，直到跑完才冒出来。
+    for window in (200_000, 1_000_000, 4_000_000, 16_000_000):
         try:
-            obj = json.loads(line)
+            with open(path, "rb") as f:
+                f.seek(max(0, size - window))
+                tail = f.read().decode("utf-8", "ignore")
         except Exception:
-            continue
-        k = (obj.get("payload") or {}).get("type") or ""
-        if k == "task_complete":
-            st = "done"
-        elif k in CODEX_REQUEST_EVENTS:
-            st = "needs"
-        elif k == "task_started":
-            st = "working"
-        elif k in ("turn_aborted", "error"):
-            st = "done"
-    return st
+            return None
+        st = None
+        for line in tail.splitlines():
+            if '"event_msg"' not in line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            k = (obj.get("payload") or {}).get("type") or ""
+            if k == "task_complete":
+                st = "done"
+            elif k in CODEX_REQUEST_EVENTS:
+                st = "needs"
+            elif k == "task_started":
+                st = "working"
+            elif k in ("turn_aborted", "error"):
+                st = "done"
+        if st is not None or window >= size:
+            return st
+    return None
 
 
 def scan(emit):
@@ -308,7 +317,12 @@ def scan(emit):
             # 启动打底：历史事件不发，但"正在跑"的会话要立刻出现（working 不响铃）
             st = codex_tail_state(path)
             state[path] = st
-            if st == "working":
+            # 只有最近还在写的才算在跑：崩溃或早就不动的会话不该永远挂"运行中"
+            try:
+                fresh = (time.time() - os.path.getmtime(path)) < 900
+            except Exception:
+                fresh = False
+            if st == "working" and fresh:
                 out({"agent": "codex", "kind": "working", "session": sid, "cwd": cwd,
                      "originator": originator, "source": source, "title": title, "detail": ""})
             continue
