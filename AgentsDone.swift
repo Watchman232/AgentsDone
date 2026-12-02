@@ -693,7 +693,7 @@ final class DSHWatcher {
 
     func start() {
         guard FileManager.default.fileExists(atPath: root) else { return }
-        for f in files() { evaluate(f, emit: false) }
+        for f in files() { evaluate(f) }
         var ctx = FSEventStreamContext(version: 0,
                                        info: Unmanaged.passUnretained(self).toOpaque(),
                                        retain: nil, release: nil, copyDescription: nil)
@@ -791,9 +791,9 @@ final class DSHWatcher {
         return names.filter { $0.hasSuffix(".json") }.map { root + "/" + $0 }
     }
 
-    private func scan() { for f in files() { evaluate(f, emit: true) } }
+    private func scan() { for f in files() { evaluate(f) } }
 
-    private func evaluate(_ path: String, emit: Bool) {
+    private func evaluate(_ path: String) {
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
               let mtime = attrs[.modificationDate] as? Date,
               let size = attrs[.size] as? Int else { return }
@@ -827,7 +827,8 @@ final class DSHWatcher {
         let previous = last[path]
         last[path] = (state, lastTurn, mtime, size)
 
-        guard emit || (previous == nil && state == "working"), previous?.state != state, lastTurn > 0, !blank, !cwd.isEmpty else { return }
+        guard previous?.state != state, previous != nil || state == "working",
+              lastTurn > 0, !blank, !cwd.isEmpty else { return }
         let sid = (path as NSString).lastPathComponent.replacingOccurrences(of: ".json", with: "")
         let project = cwd.isEmpty ? "DSH" : (cwd as NSString).lastPathComponent
         DispatchQueue.main.async {
@@ -924,7 +925,6 @@ final class ZCodeWatcher {
     private let dbPath: String
     private var stream: FSEventStreamRef?
     private var last: [String: String] = [:]
-    private var primed = false
     var onEvent: ((HookEvent) -> Void)?
 
     init(root: String? = nil) {
@@ -941,22 +941,21 @@ final class ZCodeWatcher {
 
     func start() {
         guard FileManager.default.fileExists(atPath: dbPath) else { return }
-        scan(emit: false)
-        primed = true
+        scan()
         var ctx = FSEventStreamContext(version: 0,
                                        info: Unmanaged.passUnretained(self).toOpaque(),
                                        retain: nil, release: nil, copyDescription: nil)
         let flags = UInt32(kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer)
         stream = FSEventStreamCreate(nil, { _, info, _, _, _, _ in
             guard let info else { return }
-            Unmanaged<ZCodeWatcher>.fromOpaque(info).takeUnretainedValue().scan(emit: true)
+            Unmanaged<ZCodeWatcher>.fromOpaque(info).takeUnretainedValue().scan()
         }, &ctx, [dir] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.6, flags)
         guard let stream else { return }
         FSEventStreamSetDispatchQueue(stream, DispatchQueue(label: "agentsdone.zcode"))
         FSEventStreamStart(stream)
     }
 
-    private func scan(emit: Bool) {
+    private func scan() {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return }
         defer { sqlite3_close(db) }
@@ -989,7 +988,7 @@ final class ZCodeWatcher {
             }
             let previous = last[taskId]
             last[taskId] = state
-            guard emit || (previous == nil && state == "working"), previous != state else { continue }
+            guard previous != state, previous != nil || state == "working" else { continue }
             let project = workspace.isEmpty ? "ZCode" : (workspace as NSString).lastPathComponent
             let detail = (status == "error" || status == "failed") ? L.t("任务出错", "Task errored") : ""
             let ev = HookEvent(agent: "zcode", kind: state, sessionId: taskId, cwd: workspace,
@@ -1014,7 +1013,6 @@ final class AntigravityWatcher {
     private var stream: FSEventStreamRef?
     private var timer: DispatchSourceTimer?
     private var last: [String: String] = [:]
-    private var primed = false
     var onEvent: ((HookEvent) -> Void)?
 
     init(root: String? = nil) {
@@ -1031,10 +1029,9 @@ final class AntigravityWatcher {
 
     func start() {
         guard FileManager.default.fileExists(atPath: dir) else { return }
-        scan(emit: false)
+        scan()
         // 库里一条都读不到，说明当时被 Antigravity 占着；等下一轮再算打底完成，
         // 否则会把老会话当成"刚刚完成"弹出来
-        primed = !last.isEmpty
 
         var ctx = FSEventStreamContext(version: 0,
                                        info: Unmanaged.passUnretained(self).toOpaque(),
@@ -1053,7 +1050,7 @@ final class AntigravityWatcher {
                 }
             }
             guard relevant else { return }
-            Unmanaged<AntigravityWatcher>.fromOpaque(info).takeUnretainedValue().scan(emit: true)
+            Unmanaged<AntigravityWatcher>.fromOpaque(info).takeUnretainedValue().scan()
         }, &ctx, [dir] as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.5, flags)
         if let stream {
             FSEventStreamSetDispatchQueue(stream, DispatchQueue(label: "agentsdone.antigravity"))
@@ -1065,7 +1062,7 @@ final class AntigravityWatcher {
         t.schedule(deadline: .now() + 2, repeating: 3)
         t.setEventHandler { [weak self] in
             guard let self, self.touched() else { return }
-            self.scan(emit: true)
+            self.scan()
         }
         t.resume()
         timer = t
@@ -1182,13 +1179,16 @@ final class AntigravityWatcher {
         return String(plain.prefix(80))
     }
 
-    private func scan(emit: Bool) {
+    private func scan() {
         let all = summaries()
-        if !primed && !all.isEmpty { primed = true }
+        guard !all.isEmpty else { return }        // 库被占着读不到时，别当成"会话都消失了"
         for (id, m) in all {
             // 会话级状态：优先看最后一步
             let (stepStatus, err) = lastStep(id)
             let running = m.status.contains("RUNNING") || m.status.contains("BUSY")
+            // 会话库被 Antigravity 锁住时读不到最后一步（-1）。此时沿用上次结论，
+            // 否则状态会在 done / needs 之间来回跳，清掉的会话又反复冒出来
+            if stepStatus == -1, let known = last[id], known != "working" { continue }
 
             var state = "done"
             var detail = ""
@@ -1214,7 +1214,7 @@ final class AntigravityWatcher {
 
             let previous = last[id]
             last[id] = state
-            guard emit || (previous == nil && state == "working"), previous != state else { continue }
+            guard previous != state, previous != nil || state == "working" else { continue }
             let title = m.title.isEmpty ? "" : String(m.title.prefix(60))
             let ev = HookEvent(agent: "antigravity", kind: state, sessionId: id, cwd: "",
                                project: "Antigravity", title: title,
