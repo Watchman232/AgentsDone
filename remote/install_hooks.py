@@ -19,7 +19,10 @@ SPOOL = ("python3 -c \"import sys,json,os;"
          "e=json.load(sys.stdin);"
          "e['_tp']=os.environ.get('TERM_PROGRAM','');"
          "open(p,'a').write(json.dumps(e,ensure_ascii=False)+chr(10))\"")
-EVENTS = ["Stop", "Notification", "PermissionRequest", "SessionStart", "PostToolUse", "SessionEnd"]
+# UserPromptSubmit 必须有：它是"这一轮开始了"的唯一信号，只靠 PostToolUse
+# 会让不调用工具的回合一直停在上一轮的状态里
+EVENTS = ["UserPromptSubmit", "Stop", "Notification", "PermissionRequest",
+          "SessionStart", "PostToolUse", "SessionEnd"]
 MARK = "agentsdone"
 
 
