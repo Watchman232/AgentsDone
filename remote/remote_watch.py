@@ -24,6 +24,9 @@ def _env_path(name, default):
 # Codex 的会话目录（默认 ~/.codex/sessions，可用 AGENTSDONE_CODEX_ROOT 覆盖）
 CODEX_HOME = _env_path("AGENTSDONE_CODEX_ROOT", os.path.join(HOME, ".codex"))
 CODEX = os.path.join(CODEX_HOME, "sessions")
+# Claude 的配置目录：默认 ~/.claude，可用 CLAUDE_CONFIG_DIR 覆盖
+CLAUDE_DIR = os.path.expanduser(os.environ.get("CLAUDE_CONFIG_DIR")
+                                or os.path.join(HOME, ".claude"))
 SPOOL = _env_path("AGENTSDONE_SPOOL", os.path.join(HOME, ".agentsdone", "spool.jsonl"))
 DUMP = "--dump" in sys.argv
 INTERVAL = 1.5
@@ -302,6 +305,48 @@ def codex_tail_state(path):
     return None
 
 
+def _claude_transcript(sid, hint):
+    """找会话的转写文件：优先用事件里带的路径，否则按 session id 找。"""
+    if hint and os.path.exists(hint):
+        return hint
+    hits = glob.glob(os.path.join(CLAUDE_DIR, "projects", "*", sid + ".jsonl"))
+    return hits[0] if hits else ""
+
+
+def recover_claude(data):
+    """打底阶段把"还在跑"的 Claude 会话补回来。
+
+    钩子只在事件发生时发消息，重连或重启后不会补发，于是正在跑的会话
+    会一直不出现（看起来像"又是没有"）。这里从 spool 还原每个会话的最后
+    事件，只补运行中、且转写文件 15 分钟内还在写的：已有结论的（完成 / 等你）
+    不重发，早就停下的旧会话也不会被翻出来。
+    """
+    last = {}
+    for line in data.decode("utf-8", "ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            ev = json.loads(line)
+        except Exception:
+            continue
+        sid = ev.get("session_id") or ""
+        if sid:
+            last[sid] = ev
+    for sid, ev in last.items():
+        if CLAUDE_KIND.get(ev.get("hook_event_name") or "") != "working":
+            continue
+        path = _claude_transcript(sid, ev.get("transcript_path") or "")
+        try:
+            if not path or (time.time() - os.path.getmtime(path)) >= 900:
+                continue
+        except Exception:
+            continue
+        out({"agent": "claude", "kind": "working", "session": sid,
+             "cwd": ev.get("cwd") or "", "tp": ev.get("_tp") or "",
+             "title": claude_title(path), "detail": ""})
+
+
 def scan(emit):
     global spool_off
     # ---- Codex：直接读它的 rollout 日志 ----
@@ -360,7 +405,10 @@ def scan(emit):
     # ---- Claude：读 hook 写进来的 spool ----
     new, data = read_new(SPOOL, spool_off)
     spool_off = new
-    if not data or not emit:
+    if not data:
+        return
+    if not emit:
+        recover_claude(data)
         return
     for line in data.decode("utf-8", "ignore").splitlines():
         line = line.strip()

@@ -1530,6 +1530,11 @@ final class RemoteWatcher {
     func refresh() {
         let want = Set(targets())
         for host in conns.keys where !want.contains(host) { teardown(host) }
+        // ssh 进程已退出、但 terminationHandler 没来得及清掉的：主动收尸再重连，
+        // 否则流死了却一直当成"已连接"，远端会话就再也不更新
+        for (host, c) in conns where want.contains(host) {
+            if let proc = c.proc, !proc.isRunning { conns[host] = nil }
+        }
         for host in want where conns[host] == nil { connect(host) }
         notifyStatus()
     }
@@ -1605,8 +1610,9 @@ final class RemoteWatcher {
         }
 
         do { try p.run() } catch {
-            conn.state = "error"
-            conns[host] = conn
+            // 瞬时失败（资源紧张、ssh 暂时不可用）不能把占位留在 conns 里，
+            // 否则 refresh() 永远认为"已连接"，远端会话就再也不更新了
+            conns[host] = nil
             notifyStatus()
             return
         }
