@@ -279,7 +279,10 @@ func codexEvent(_ raw: String) -> [String: Any]? {
 
 // MARK: - 安装 / 移除 Claude Code hooks（用 Swift 做，避免依赖 python3）
 
-let HOOK_EVENTS = ["Stop", "Notification", "PermissionRequest", "SessionStart", "PostToolUse", "SessionEnd"]
+// UserPromptSubmit 是「这一轮又开始了」的唯一信号。没有它，一次 Stop 之后的
+// 后续轮次在面板里会一直停在「已完成」，直到碰巧调用一次工具才变回运行中。
+let HOOK_EVENTS = ["UserPromptSubmit", "SessionStart", "PostToolUse", "Stop",
+                   "Notification", "PermissionRequest", "SessionEnd"]
 
 func homeDir() -> String {
     // NSHomeDirectory() 不认 $HOME，测试/多用户场景要显式优先
