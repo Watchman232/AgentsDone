@@ -2609,8 +2609,17 @@ private struct PulsingDot: View {
     }
 }
 
+/// 量一下会话列表的真实高度，好让滚动区贴着内容收放
+private struct ListHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct PanelView: View {
     @ObservedObject var store: Store
+    @State private var listHeight: CGFloat = 450
     var onJump: (Session) -> Void
     var onClear: () -> Void
     var onMute: () -> Void
@@ -2757,7 +2766,20 @@ struct PanelView: View {
                 if SnapshotFlag.active {
                     sessionList
                 } else {
-                    ScrollView { sessionList }.frame(maxHeight: 450)
+                    // ScrollView 默认贪心占满能给的高度，内容少时也撑到 450，
+                    // 底部空出一大片白。这里量一次内容高度，贴着内容收放，
+                    // 超过 450 才滚动。默认 450 是为了弹框一出来就有正常尺寸。
+                    ScrollView {
+                        sessionList.background(
+                            GeometryReader { g in
+                                Color.clear.preference(key: ListHeightKey.self, value: g.size.height)
+                            }
+                        )
+                    }
+                    .frame(height: min(listHeight, 450))
+                    .onPreferenceChange(ListHeightKey.self) { h in
+                        if abs(h - listHeight) > 0.5 { listHeight = h }
+                    }
                 }
             }
 
